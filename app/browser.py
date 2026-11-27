@@ -439,6 +439,21 @@ class CDPBrowser:
                          "network_failed": 0}
         upload_failures: list[str] = []
         request_phases: dict[str, str] = {}
+        registration_requests: dict[str, dict | None] = {}
+        registration_streams: dict[str, bytearray] = {}
+
+        def capture_chunk(request_id: str, encoded: str) -> None:
+            buf = registration_streams[request_id]
+            # Registration receipts are small JSON documents. Fall back to the
+            # normal CDP body lookup if a browser supplies an unexpected stream.
+            if len(buf) + len(encoded) > 1024 * 1024:
+                del registration_streams[request_id]
+                return
+            try:
+                buf.extend(base64.b64decode(encoded, validate=True))
+            except ValueError:
+                del registration_streams[request_id]
+
         intercept_chooser = False
         try:
             command("Page.enable")
@@ -466,6 +481,7 @@ class CDPBrowser:
                 "selector": '[data-pip2api-upload-composer="1"] [data-slot="prompt-composer-resource-runtime"] input[type="file"][multiple]'})
             input_node_id = node.get("nodeId")
             if input_node_id:
+                pending.clear()
                 command("DOM.setFileInputFiles", {"files": [str(path.resolve())],
                         "nodeId": input_node_id})
             else:
@@ -499,9 +515,10 @@ class CDPBrowser:
                         chooser = item
                 if not chooser or not chooser.get("params", {}).get("backendNodeId"):
                     raise BrowserError("Pippit did not open the expected file chooser")
+                pending.clear()
                 command("DOM.setFileInputFiles", {"files": [str(path.resolve())],
                         "backendNodeId": chooser["params"]["backendNodeId"]})
-            tracked: dict[str, str] = {}
+            tracked: set[str] = set()
             # Large image references can take longer than 90 seconds through
             # the account proxy. Keep the wait bounded by the task timeout.
             megabytes = (path.stat().st_size + (1 << 20) - 1) // (1 << 20)
@@ -523,6 +540,11 @@ class CDPBrowser:
                 if method == "Network.requestWillBeSent":
                     request = params.get("request") or {}
                     route = urllib.parse.urlsplit(str(request.get("url") or "")).path
+                    if "redirectResponse" in params:
+                        registration_requests.pop(request_id, None)
+                        tracked.discard(request_id)
+                        registration_streams.pop(request_id, None)
+                        request_phases.pop(request_id, None)
                     if route.endswith("/asset/prepare_upload_cloud"):
                         request_phases[request_id] = "prepare"
                         upload_started = True
@@ -532,15 +554,14 @@ class CDPBrowser:
                     elif route.endswith("/asset/create_cloud_asset"):
                         request_phases[request_id] = "cloud_asset"
                         upload_started = True
-                    if route.endswith("/asset/create_v2"):
+                    if route.endswith("/asset/create_v2") and request.get("method") == "POST":
                         request_phases[request_id] = "registration"
                         upload_started = True
-                        raw = request.get("postData")
-                        if raw:
-                            try:
-                                create_body = json.loads(raw)
-                            except ValueError:
-                                pass
+                        try:
+                            body = json.loads(request.get("postData") or "null")
+                        except ValueError:
+                            body = None
+                        registration_requests[request_id] = body if isinstance(body, dict) else None
                 elif method == "Network.responseReceived":
                     response = params.get("response") or {}
                     route = urllib.parse.urlsplit(str(response.get("url") or "")).path
@@ -554,9 +575,21 @@ class CDPBrowser:
                         upload_phases["chunks"] += 1
                     elif route.endswith("/asset/create_cloud_asset"):
                         upload_phases["cloud_asset"] += 1
-                    if route.endswith("/asset/create_v2"):
+                    if route.endswith("/asset/create_v2") and request_id in registration_requests:
                         upload_phases["registration"] += 1
-                        tracked[request_id] = route
+                        if status >= 400:
+                            raise BrowserRejected(f"Pippit asset registration HTTP {status}")
+                        if 200 <= status < 300:
+                            tracked.add(request_id)
+                            try:
+                                stream = command("Network.streamResourceContent", {"requestId": request_id})
+                            except BrowserError:
+                                # Older Chrome versions still support getResponseBody.
+                                continue
+                            registration_streams[request_id] = bytearray()
+                            capture_chunk(request_id, stream.get("bufferedData") or "")
+                elif method == "Network.dataReceived" and request_id in registration_streams:
+                    capture_chunk(request_id, params.get("data") or "")
                 elif method == "Network.loadingFailed":
                     upload_phases["network_failed"] += 1
                     phase = request_phases.get(request_id)
@@ -564,14 +597,22 @@ class CDPBrowser:
                         error = str(params.get("errorText") or "network failed")
                         upload_failures.append(f"{phase}:{error[:80]}")
                 elif method == "Network.loadingFinished" and request_id in tracked:
-                    result = command("Network.getResponseBody", {"requestId": request_id})
-                    raw = result.get("body") or "{}"
-                    if result.get("base64Encoded"):
-                        raw = base64.b64decode(raw).decode("utf-8", "replace")
+                    raw = registration_streams.pop(request_id, None)
+                    if not raw:
+                        try:
+                            result = command("Network.getResponseBody", {"requestId": request_id})
+                        except BrowserError as exc:
+                            raise BrowserError(f"Pippit asset registration receipt unavailable: {exc}") from exc
+                        raw = result.get("body") or ""
+                        if result.get("base64Encoded"):
+                            raw = base64.b64decode(raw)
                     try:
                         create_result = json.loads(raw)
                     except ValueError as exc:
                         raise BrowserError("Pippit asset creation returned invalid JSON") from exc
+                    if not isinstance(create_result, dict) or "ret" not in create_result:
+                        raise BrowserError("Pippit asset registration returned an invalid receipt")
+                    create_body = registration_requests[request_id]
         except (OSError, websocket.WebSocketException) as exc:
             raise BrowserError(f"Pippit browser upload failed: {type(exc).__name__}") from exc
         finally:

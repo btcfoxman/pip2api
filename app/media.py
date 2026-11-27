@@ -267,7 +267,7 @@ def upload_media_bytes(data: bytes, mime: str, filename: str, kind: str, *,
                     result = browser.upload_file(path)
                     break
                 except BrowserRejected as exc:
-                    if "ret=1" not in str(exc) or unique_retry:
+                    if not str(exc).startswith("Pippit ret=1:") or unique_retry:
                         raise
                     variant = (_unique_image_copy(data, mime) if kind == "images"
                                else _unique_mp4_copy(data, mime) if kind == "videos" else None)

@@ -20,7 +20,7 @@ from websocket import WebSocketException
 
 from .browser import BrowserError, CDPBrowser, account_proxy_url
 from .catalog import bind_prompt
-from .media import _download, upload_media, upload_media_bytes
+from .media import MediaError, _download, upload_media, upload_media_bytes
 from .store import Store
 from .membership import subscription_observation
 
@@ -327,13 +327,16 @@ class PippitClient:
         result: dict[str, list[dict[str, Any]]] = {}
         for kind in ("images", "videos", "audios"):
             result[kind] = []
-            for source in normalized[kind]:
+            for index, source in enumerate(normalized[kind], 1):
                 if source.startswith("pippit:"):
                     uploaded = upload_media(source, kind, browser=self.browser, proxy_url=proxy)
                     reference = self._query_asset_ref(uploaded, kind, project_id)
                 else:
                     with self.media_slots.slot() if self.media_slots is not None else nullcontext():
-                        reference = self._prepare_reference(source, kind, proxy, project_id)
+                        try:
+                            reference = self._prepare_reference(source, kind, proxy, project_id)
+                        except MediaError as exc:
+                            raise MediaError(f"{kind} {index}/{len(normalized[kind])}: {exc}") from exc
                 result[kind].append(reference)
         return result
 
