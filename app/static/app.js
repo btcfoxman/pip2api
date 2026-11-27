@@ -31,6 +31,24 @@ function failureMessage(task) {
   return publicErrors[String(task.error_code || "").toUpperCase()] || "生成失败，积分已返还，请重试~";
 }
 
+function membershipCell(member) {
+  if (!member || typeof member.active !== "boolean") return '<td><span class="cell-sub">待获取</span></td>';
+  const formatDay = seconds => {
+    if (!Number.isFinite(seconds) || seconds <= 0) return "—";
+    const date = new Date(seconds * 1000);
+    return [date.getMonth() + 1, date.getDate()].map(n => String(n).padStart(2, "0")).join(".");
+  };
+  const expired = member.expires_at > 0 && member.expires_at * 1000 <= Date.now();
+  const level = member.level || "会员";
+  let label = "非会员";
+  if (member.active) label = expired ? level + " · 已到期" : level;
+  else if (expired && member.level) label = "非会员 · 上期 " + level + " 已到期";
+  const period = member.starts_at || member.expires_at
+    ? formatDay(member.starts_at) + "~" + formatDay(member.expires_at)
+    : (member.active ? "有效期未提供" : "");
+  return `<td><span class="cell-title${!member.active || expired ? " danger" : ""}">${escapeHtml(label)}</span><span class="cell-sub mono">${period}</span></td>`;
+}
+
 function renderAccounts() {
   const enabled = state.accounts.filter((item) => item.enabled); const disabled = state.accounts.filter((item) => !item.enabled);
   const items = state.accountFilter === "enabled" ? enabled : disabled;
@@ -40,6 +58,7 @@ function renderAccounts() {
     const detail = `VIP ${quota.vip_credit ?? 0} / Gift ${quota.gift_credit ?? 0} / Add-on ${quota.purchase_credit ?? 0}${quota._stale ? " · 额度明细待刷新" : ""}`;
     return `<tr><td><span class="cell-title"><span class="account-id mono">#${account.id}</span>${escapeHtml(account.name)}</span><span class="cell-sub">${escapeHtml(account.email || account.user_id || "")}</span></td>
       <td>${badge(account.enabled ? account.status : ["disabled_low_balance", "suspended"].includes(account.status) ? account.status : "disabled")}<span class="cell-sub" title="${escapeHtml(account.last_error)}">${escapeHtml(account.last_error)}</span></td>
+      ${membershipCell(account.membership)}
       <td title="${escapeHtml(detail)}"><span class="cell-title mono">${escapeHtml(account.last_balance ?? "-")}</span><span class="cell-sub">${escapeHtml(detail)}</span></td>
       <td><input class="priority-input mono" data-account-priority="${account.id}" type="number" min="0" max="2147483647" step="1" value="${account.priority ?? 0}" title="优先级越高越先执行；相同优先级按余额和账号编号排序" aria-label="账号 #${account.id} 执行优先级"></td>
       <td><span class="slots ${account.active_tasks ? "busy" : ""}"><i></i><b class="mono">${account.active_tasks || 0} /</b><input class="concurrency-input mono" data-account-concurrency="${account.id}" type="number" min="1" value="${account.max_concurrency}" title="修改账号并发"></span></td><td class="mono">${account.total_uses || 0}</td>
@@ -148,7 +167,7 @@ $("#costReferenceButton").addEventListener("click", async () => { $("#costRefere
 $("#accountForm").addEventListener("submit", async (event) => { event.preventDefault(); const data = Object.fromEntries(new FormData(event.currentTarget)); try { data.max_concurrency = Number(data.max_concurrency || 1); data.cdp_port = Number(data.cdp_port || 0); await api("/api/accounts", { method: "POST", body: JSON.stringify(data) }); event.currentTarget.reset(); $("#accountDialog").close(); toast("Account saved. Open web login next."); await refresh(); } catch (error) { toast(error.message, true); } });
 $("#batchForm").addEventListener("submit", async (event) => { event.preventDefault(); const form = event.currentTarget; const panel = $("#batchResult"); try { const result = await api("/api/accounts/batch-import", { method: "POST", body: JSON.stringify({ text: form.elements.namedItem("text").value }) }); const errorText = (result.errors || []).join("\n"); panel.hidden = false; panel.classList.toggle("error", Boolean(errorText)); panel.textContent = `Input ${result.input_count} / Saved ${result.count}${errorText ? `\n${errorText}` : ""}`; await refresh(); if (!errorText) setTimeout(() => $("#batchDialog").close(), 700); } catch (error) { panel.hidden = false; panel.classList.add("error"); panel.textContent = error.message; toast(error.message, true); } });
 $("#profileResetForm").addEventListener("submit", async (event) => { event.preventDefault(); const form = event.currentTarget; try { await api(`/api/accounts/${form.account_id.value}/profile/reset`, { method: "POST", body: JSON.stringify({ proxy_url: form.proxy_url.value || null, start_login: form.start_login.checked }) }); $("#profileResetDialog").close(); toast("Profile 已重置"); await refresh(); } catch (error) { toast(error.message, true); } });
-$("#settingsForm").addEventListener("submit", async (event) => { event.preventDefault(); const form = event.currentTarget; const field = (name) => form.elements.namedItem(name); const payload = { task_workers: Number(field("task_workers").value), task_queue_capacity: Number(field("task_queue_capacity").value), poll_interval_seconds: Number(field("poll_interval_seconds").value), task_timeout_seconds: Number(field("task_timeout_seconds").value), daily_checkin_enabled: field("daily_checkin_enabled").checked, low_balance_disable_threshold: Number(field("low_balance_disable_threshold").value), chrome_executable: field("chrome_executable").value, chrome_user_data_root: field("chrome_user_data_root").value, allow_video_reference_inputs: field("allow_video_reference_inputs").checked, prompt_media_reference_cleanup_enabled: field("prompt_media_reference_cleanup_enabled").checked }; try { state.settings = await api("/api/settings", { method: "PATCH", body: JSON.stringify(payload) }); $("#settingsDialog").close(); toast("Settings saved"); await refresh(); } catch (error) { toast(error.message, true); } });
+$("#settingsForm").addEventListener("submit", async (event) => { event.preventDefault(); const form = event.currentTarget; const field = (name) => form.elements.namedItem(name); const payload = { task_workers: Number(field("task_workers").value), media_preparation_concurrency: Number(field("media_preparation_concurrency").value), task_queue_capacity: Number(field("task_queue_capacity").value), poll_interval_seconds: Number(field("poll_interval_seconds").value), task_timeout_seconds: Number(field("task_timeout_seconds").value), daily_checkin_enabled: field("daily_checkin_enabled").checked, low_balance_disable_threshold: Number(field("low_balance_disable_threshold").value), chrome_executable: field("chrome_executable").value, chrome_user_data_root: field("chrome_user_data_root").value, allow_video_reference_inputs: field("allow_video_reference_inputs").checked, prompt_media_reference_cleanup_enabled: field("prompt_media_reference_cleanup_enabled").checked }; try { state.settings = await api("/api/settings", { method: "PATCH", body: JSON.stringify(payload) }); $("#settingsDialog").close(); toast("Settings saved"); await refresh(); } catch (error) { toast(error.message, true); } });
 $("#taskForm").addEventListener("submit", async (event) => { event.preventDefault(); if (!validateJson()) return; try { const task = await api("/api/tasks", { method: "POST", body: $("#requestJson").value }); $("#taskDialog").close(); toast(`任务已创建：${task.id}`); await refresh(); } catch (error) { toast(error.message, true); } });
 $("#clearTasks").addEventListener("click", async () => { try { const result = await api("/api/tasks", { method: "DELETE" }); toast(`已清理 ${result.deleted} 个任务`); await refresh(); } catch (error) { toast(error.message, true); } });
 

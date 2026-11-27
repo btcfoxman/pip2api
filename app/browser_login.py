@@ -314,6 +314,7 @@ class BrowserLoginManager:
                     watermark_status = await asyncio.to_thread(client.ensure_no_watermark)
                 except (BrowserError, PippitError) as exc:
                     raise LoginError(f"Pippit no-watermark verification failed: {exc}") from exc
+                membership = await asyncio.to_thread(client.membership, login_user_id)
                 if await asyncio.to_thread(client.login_identity) != login_user_id:
                     raise LoginError('Pippit account changed during login verification')
                 values = {"cdp_port": active["desktop"].cdp_port,
@@ -329,7 +330,7 @@ class BrowserLoginManager:
                                    "last_error": f"credit balance below {threshold}"})
                 with self.service._lock:
                     self.store.clear_media_cache(account_id)
-                    result = self.store.update_account(account_id, values, login_identity=login_user_id)
+                    result = self.store.update_account(account_id, values, login_identity=login_user_id, membership=membership)
                     self.active = None  # Viewer ticket expires; Chrome stays online.
                 result["watermark_status"] = watermark_status
                 return result

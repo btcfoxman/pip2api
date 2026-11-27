@@ -19,7 +19,7 @@ from typing import Any
 from .browser import BrowserError, BrowserRejected, browser_alive, start_managed_browser, stop_managed_browser
 from .browser_runtime import BrowserRuntime
 from .catalog import normalize_request
-from .client import PippitClient, PippitError, account_media_lock
+from .client import PippitClient, PippitError, MediaPreparationSlots
 from .errors import public_error
 from .media import MediaError
 from .store import Store
@@ -76,6 +76,7 @@ def _estimate_cost(normalized: dict[str, Any], costs: list[dict[str, Any]]) -> f
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "task_workers": 10,
+    "media_preparation_concurrency": 4,
     "task_queue_capacity": 100,
     "poll_interval_seconds": 8,
     "task_timeout_seconds": 1800,
@@ -96,6 +97,7 @@ class Service(DailyCheckinMixin):
         self._pool = ThreadPoolExecutor(max_workers=50, thread_name_prefix="pip-task")
         self._lock = threading.RLock()
         self._active: dict[int, int] = {}
+        self._media_slots = MediaPreparationSlots(int(self.settings()["media_preparation_concurrency"]))
         self._worker_slots = threading.BoundedSemaphore(50)
         self._started = False
         self._stop = threading.Event()
@@ -115,7 +117,14 @@ class Service(DailyCheckinMixin):
         for key in ("task_workers", "task_queue_capacity", "poll_interval_seconds", "task_timeout_seconds"):
             if key in filtered and not 1 <= int(filtered[key]) <= (3600 if key != "task_queue_capacity" else 10000):
                 raise ValueError(f"invalid {key}")
-        self.store.update_settings(filtered)
+        if "media_preparation_concurrency" in filtered:
+            limit = filtered["media_preparation_concurrency"]
+            if type(limit) is not int or not 1 <= limit <= 50:
+                raise ValueError("media_preparation_concurrency must be an integer from 1 to 50")
+        with self._lock:
+            self.store.update_settings(filtered)
+            if "media_preparation_concurrency" in filtered:
+                self._media_slots.resize(filtered["media_preparation_concurrency"])
         self._checkin_wakeup.set()
         return self.settings()
 
@@ -293,8 +302,8 @@ class Service(DailyCheckinMixin):
 
     def _check_account_live(self, account: dict[str, Any]) -> dict[str, Any]:
         account_id = int(account["id"])
-        def update_check(values):
-            return self.store.update_account(account_id, values,
+        def update_check(values, membership=None):
+            return self.store.update_account(account_id, values, membership=membership,
                 expected={**identity_snapshot(account), 'status': account['status']})
         port = int(account["cdp_port"] or 0)
         if not browser_alive(port):
@@ -304,9 +313,10 @@ class Service(DailyCheckinMixin):
         # loading. After a service restart, one early fetch failure should not
         # put an otherwise valid account into login_required for an entire
         # maintenance interval. Complete HTTP rejections still fail promptly.
+        client = PippitClient(account)
         for attempt in range(3):
             try:
-                state = PippitClient(account).account_state()
+                state = client.account_state()
                 break
             except BrowserRejected as exc:
                 return update_check({"status": "login_required", "last_error": str(exc)[:300]})
@@ -315,7 +325,7 @@ class Service(DailyCheckinMixin):
                     return update_check({"status": "login_required", "last_error": str(exc)[:300]})
                 time.sleep(1)
         balance, buckets = validated_credit_state(state)
-        project_id = PippitClient(account).browser.project_id()
+        project_id = client.browser.project_id()
         threshold = float(self.settings()["low_balance_disable_threshold"] or 0)
         values: dict[str, Any] = {"balance": balance, "balance_details": buckets,
                                   "status": "active", "last_error": ""}
@@ -324,7 +334,7 @@ class Service(DailyCheckinMixin):
         if threshold > 0 and balance < threshold:
             values.update({"enabled": False, "status": "disabled_low_balance",
                            "last_error": f"credit balance below {threshold}"})
-        return update_check(values)
+        return update_check(values, client.membership(account.get("login_user_id") or ""))
 
     def _run(self, task_id: str) -> None:
         task = self.store.task(task_id)
@@ -384,45 +394,46 @@ class Service(DailyCheckinMixin):
                 account_id = int(account["id"])
                 owned = False
                 try:
-                    with account_media_lock(account_id):
-                        if self._stop.is_set():
-                            return
-                        self.store.update_task(task_id, {"account_id": account_id,
-                            "status": "preparing", "progress": 5, "balance_before": None,
-                            "run_id": "", "thread_id": "", "error_code": "", "error_message": ""})
-                        account, owned = self.browser_runtime.acquire(account)
-                        client = PippitClient(account, store=self.store)
-                        # A just-started Chrome can expose CDP before the app is ready.
-                        for attempt in range(12):
-                            try:
-                                before = client.account_state()["available_balance"]
-                                break
-                            except BrowserError as exc:
-                                if "JavaScript request failed" not in str(exc) or attempt == 11:
-                                    raise
-                                if self._stop.wait(2):
-                                    return
-                        self.store.update_account(account_id, {"balance": before, "status": "active"})
-                        self.store.update_task(task_id, {"balance_before": before, "progress": 12})
-                        assets = client.upload_inputs(task["normalized"])
-                        self.store.update_task(task_id, {"cost_evidence": input_evidence(assets)})
-                        self.store.update_task(task_id, {"progress": 30})
-                        attempted.append(account_id)
-                        self.store.update_task(task_id, {"attempted_account_ids": attempted})
+                    if self._stop.is_set():
+                        return
+                    self.store.update_task(task_id, {"account_id": account_id,
+                        "status": "preparing", "progress": 5, "balance_before": None,
+                        "run_id": "", "thread_id": "", "error_code": "", "error_message": ""})
+                    account, owned = self.browser_runtime.acquire(account)
+                    client = PippitClient(account, store=self.store, media_slots=self._media_slots)
+                    # A just-started Chrome can expose CDP before the app is ready.
+                    for attempt in range(12):
                         try:
-                            submitted = client.submit(task["normalized"], assets)
-                        except BrowserRejected as exc:
-                            if not _credit_rejected(str(exc)):
-                                self._fail(task_id, "UPSTREAM_REJECTED", str(exc))
-                                return
-                            raise AccountCreditRejected(str(exc)) from exc
+                            before = client.account_state()["available_balance"]
+                            break
                         except BrowserError as exc:
-                            self._fail(task_id, "UPSTREAM_SUBMIT_OUTCOME_UNKNOWN",
-                                       str(exc) + "; automatic resubmission is disabled")
+                            if "JavaScript request failed" not in str(exc) or attempt == 11:
+                                raise
+                            if self._stop.wait(2):
+                                return
+                    self.store.update_account(account_id, {"balance": before, "status": "active"})
+                    self.store.update_task(task_id, {"balance_before": before, "progress": 12})
+                    assets = client.upload_inputs(task["normalized"])
+                    self.store.update_task(task_id, {"cost_evidence": input_evidence(assets)})
+                    if self._stop.is_set():
+                        return
+                    self.store.update_task(task_id, {"progress": 30})
+                    attempted.append(account_id)
+                    self.store.update_task(task_id, {"attempted_account_ids": attempted})
+                    try:
+                        submitted = client.submit(task["normalized"], assets)
+                    except BrowserRejected as exc:
+                        if not _credit_rejected(str(exc)):
+                            self._fail(task_id, "UPSTREAM_REJECTED", str(exc))
                             return
-                        self.store.update_task(task_id, {"status": "submitted", "progress": 40,
-                                                      "run_id": submitted["run_id"],
-                                                      "thread_id": submitted["thread_id"]})
+                        raise AccountCreditRejected(str(exc)) from exc
+                    except BrowserError as exc:
+                        self._fail(task_id, "UPSTREAM_SUBMIT_OUTCOME_UNKNOWN",
+                                   str(exc) + "; automatic resubmission is disabled")
+                        return
+                    self.store.update_task(task_id, {"status": "submitted", "progress": 40,
+                                                  "run_id": submitted["run_id"],
+                                                  "thread_id": submitted["thread_id"]})
                     self._poll(task_id, client,
                                time.monotonic() + int(self.settings()["task_timeout_seconds"]))
                     return

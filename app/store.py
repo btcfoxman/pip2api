@@ -90,6 +90,8 @@ class Store:
             if "priority" not in {row[1] for row in db.execute("PRAGMA table_info(accounts)")}:
                 db.execute("ALTER TABLE accounts ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
             account_columns = {row[1] for row in db.execute("PRAGMA table_info(accounts)")}
+            if "membership_json" not in account_columns:
+                db.execute("ALTER TABLE accounts ADD COLUMN membership_json TEXT NOT NULL DEFAULT '{}'")
             for name in ("login_user_id", "last_checkin_user_id"):
                 if name not in account_columns:
                     db.execute(f"ALTER TABLE accounts ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
@@ -113,6 +115,7 @@ class Store:
         value["enabled"] = bool(value["enabled"])
         value["managed_profile"] = bool(value["managed_profile"])
         value["balance_details"] = json.loads(value.pop("balance_details_json"))
+        value["membership"] = json.loads(value.pop("membership_json")) or None
         value["last_balance"] = value["balance"]
         value["email"] = ""
         value["plan"] = "Pippit"
@@ -178,7 +181,7 @@ class Store:
                     enabled=:enabled,updated_at=:updated_at WHERE id=:id""",
                     {**values, "updated_at": now, "id": old["id"]})
                 if (values['proxy_url'] != old['proxy_url'] or values['cdp_port'] != old['cdp_port']):
-                    db.execute("UPDATE accounts SET login_user_id='',last_checkin_user_id='',last_checkin_date='' WHERE id=?",
+                    db.execute("UPDATE accounts SET login_user_id='',last_checkin_user_id='',last_checkin_date='',membership_json='{}' WHERE id=?",
                                (old['id'],))
                 account_id = int(old["id"])
             else:
@@ -216,7 +219,8 @@ class Store:
                 AND status IN ('preparing','submitted','running')""", (account_id,)).fetchone()[0])
 
     def update_account(self, account_id: int, values: dict[str, Any], *, login_identity: str | None = None,
-                       checkin_identity: str | None = None, expected: dict[str, Any] | None = None) -> dict[str, Any]:
+                       checkin_identity: str | None = None, membership: dict | None = None,
+                       expected: dict[str, Any] | None = None) -> dict[str, Any]:
         allowed = {"name", "cdp_port", "proxy_url", "project_id", "max_concurrency", "priority", "managed_profile",
                    "enabled", "status", "balance", "last_error", "last_checkin_date"}
         data = {key: value for key, value in values.items() if key in allowed}
@@ -249,6 +253,12 @@ class Store:
                 if login_identity != old['login_user_id']:
                     data.update(last_checkin_user_id='', last_checkin_date='')
                 data['login_user_id'] = login_identity
+            if reset or (login_identity is not None and login_identity != old["login_user_id"]):
+                data["membership_json"] = "{}"
+            if isinstance(membership, dict) and type(membership.get("active")) is bool and (not reset or login_identity is not None):
+                previous = json.loads(data.get("membership_json", old["membership_json"]))
+                if membership["checked_at"] >= previous.get("checked_at", 0):
+                    data["membership_json"] = _json(membership)
             if checkin_identity is not None:
                 if old['login_user_id'] != checkin_identity or reset:
                     raise ValueError('account identity changed during daily check-in')

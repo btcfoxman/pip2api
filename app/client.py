@@ -11,23 +11,57 @@ import re
 import threading
 import time
 import uuid
+from contextlib import contextmanager, nullcontext
+from weakref import WeakValueDictionary
 from typing import Any
 from zoneinfo import ZoneInfo
+
+from websocket import WebSocketException
 
 from .browser import BrowserError, CDPBrowser, account_proxy_url
 from .catalog import bind_prompt
 from .media import _download, upload_media, upload_media_bytes
 from .store import Store
+from .membership import subscription_observation
 
 
-_MEDIA_LOCKS_GUARD = threading.RLock()
-_MEDIA_LOCKS: dict[int, threading.RLock] = {}
+_RESOURCE_LOCK_GUARD = threading.Lock()
+_RESOURCE_LOCKS = WeakValueDictionary()
 
 
-def account_media_lock(account_id: int) -> threading.RLock:
-    """Serialize one account's complete reference upload batch and submission."""
-    with _MEDIA_LOCKS_GUARD:
-        return _MEDIA_LOCKS.setdefault(account_id, threading.RLock())
+def _resource_lock(*key):
+    # Callers own a strong reference while waiting or working. Idle keys expire.
+    with _RESOURCE_LOCK_GUARD:
+        lock = _RESOURCE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _RESOURCE_LOCKS[key] = lock
+        return lock
+
+
+class MediaPreparationSlots:
+    """Bound files resident in memory across tasks, including files awaiting upload."""
+    def __init__(self, limit: int):
+        self._condition = threading.Condition()
+        self._active = 0
+        self._limit = limit
+
+    def resize(self, limit: int) -> None:
+        with self._condition:
+            self._limit = limit
+            self._condition.notify_all()
+
+    @contextmanager
+    def slot(self):
+        with self._condition:
+            self._condition.wait_for(lambda: self._active < self._limit)
+            self._active += 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._active -= 1
+                self._condition.notify()
 
 
 class PippitError(Exception):
@@ -195,10 +229,13 @@ def extract_failure(run: dict[str, Any]) -> tuple[str, str]:
 
 
 class PippitClient:
-    def __init__(self, account: dict[str, Any], *, store: Store | None = None):
+    def __init__(self, account: dict[str, Any], *, store: Store | None = None,
+                 media_slots: MediaPreparationSlots | None = None):
         account_proxy_url(account)
         self.account = account
         self.store = store
+        self.media_slots = media_slots
+        self._task_project = str(account.get("project_id") or "")
         self.browser = CDPBrowser(int(account["cdp_port"]))
 
     def account_state(self) -> dict[str, Any]:
@@ -207,6 +244,22 @@ class PippitClient:
         balance = sum(float(credit.get(key) or 0) for key in
                       ("vip_credit", "gift_credit", "purchase_credit"))
         return {"available_balance": balance, "buckets": credit}
+
+    def membership(self, expected_uid: str = "") -> dict[str, Any] | None:
+        # Optional during account verification; keep its timeout separate from generation.
+        checked_at = time.time()
+        try:
+            browser = CDPBrowser(int(self.account["cdp_port"]), timeout=5)
+            identity = browser.user_info()
+            uid = identity["consumer_uid"]
+            if not uid or (expected_uid and uid != expected_uid):
+                return None
+            data = browser.post("/commerce/v1/subscription/user_info", {
+                "aid": int(identity["app_id"]), "scene": "vip", "need_sign_info": True,
+            })
+            return subscription_observation(data, uid, checked_at)
+        except (BrowserError, WebSocketException, OSError, KeyError, TypeError, ValueError):
+            return None
 
     def ensure_no_watermark(self) -> str:
         """Enable the account-level no-watermark option when the plan permits it."""
@@ -262,44 +315,52 @@ class PippitClient:
             raise PippitError("Pippit account identity could not be verified")
         return value
 
+    def _project(self) -> str:
+        if not self._task_project:
+            with _resource_lock("project", self.account["cdp_port"]):
+                self._task_project = str(self.browser.ensure_project_id())
+        return self._task_project
+
     def upload_inputs(self, normalized: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
         proxy = str(self.account.get("proxy_url") or "")
-        project_id = str(self.account.get("project_id") or self.browser.ensure_project_id())
+        project_id = self._project()
         result: dict[str, list[dict[str, Any]]] = {}
         for kind in ("images", "videos", "audios"):
             result[kind] = []
             for source in normalized[kind]:
-                if not self.store or source.startswith("pippit:"):
+                if source.startswith("pippit:"):
                     uploaded = upload_media(source, kind, browser=self.browser, proxy_url=proxy)
-                    result[kind].append(self._query_asset_ref(uploaded, kind, project_id))
-                    continue
-                data, mime, filename = _download(source, kind, proxy)
-                digest = hashlib.sha256(data).hexdigest()
-                account_id = int(self.account["id"])
-                with account_media_lock(account_id):
-                    cached = self.store.media_cache_get(account_id, kind, digest)
-                    if cached:
-                        try:
-                            result[kind].append(self._query_asset_ref(cached, kind, project_id))
-                            continue
-                        except PippitError:
-                            self.store.media_cache_delete(account_id, kind, digest)
-                    for attempt in range(2):
-                        uploaded = upload_media_bytes(data, mime, filename, kind,
-                                                      browser=self.browser)
-                        try:
-                            reference = self._query_asset_ref(uploaded, kind, project_id)
-                        except PippitAssetMismatch:
-                            # An old upload's asynchronous registration can
-                            # arrive while the next file is being watched.
-                            # Never bind a different file to this media slot.
-                            if attempt == 0:
-                                continue
-                            raise
-                        self.store.media_cache_put(account_id, kind, digest, uploaded)
-                        result[kind].append(reference)
-                        break
+                    reference = self._query_asset_ref(uploaded, kind, project_id)
+                else:
+                    with self.media_slots.slot() if self.media_slots is not None else nullcontext():
+                        reference = self._prepare_reference(source, kind, proxy, project_id)
+                result[kind].append(reference)
         return result
+
+    def _prepare_reference(self, source: str, kind: str, proxy: str, project_id: str) -> dict[str, Any]:
+        data, mime, filename = _download(source, kind, proxy)
+        if self.store is None:
+            uploaded = upload_media_bytes(data, mime, filename, kind, browser=self.browser)
+            return self._query_asset_ref(uploaded, kind, project_id)
+        digest = hashlib.sha256(data).hexdigest()
+        account_id = int(self.account["id"])
+        with _resource_lock("asset", account_id, kind, digest):
+            cached = self.store.media_cache_get(account_id, kind, digest)
+            if cached:
+                try:
+                    return self._query_asset_ref(cached, kind, project_id)
+                except PippitError:
+                    self.store.media_cache_delete(account_id, kind, digest)
+            for attempt in range(2):
+                uploaded = upload_media_bytes(data, mime, filename, kind, browser=self.browser)
+                try:
+                    reference = self._query_asset_ref(uploaded, kind, project_id)
+                    break
+                except PippitAssetMismatch:
+                    if attempt:
+                        raise
+            self.store.media_cache_put(account_id, kind, digest, uploaded)
+            return reference
 
     def _query_asset_ref(self, uploaded: dict[str, Any], kind: str,
                          project_id: str) -> dict[str, Any]:
@@ -355,7 +416,7 @@ class PippitClient:
                 "time_range": None, "security_check_scene": None}
 
     def submit(self, normalized: dict[str, Any], assets: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
-        project_id = str(self.account.get("project_id") or self.browser.ensure_project_id())
+        project_id = self._project()
         if not project_id.isdigit():
             raise PippitError("open a Pippit video project before submitting")
         param = build_video_param(normalized, assets)

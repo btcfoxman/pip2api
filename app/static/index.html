@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/static/styles.css?v=20261014-3">
   <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" defer></script>
   <script src="/api/cost-reference/assets/task-cost.js"></script>
-<script src="/static/app.js?v=daily-checkin-20261102" defer></script>
+<script src="/static/app.js?v=membership-20261127" defer></script>
   <script src="/static/browser-assist.js?v=20261011-1" defer></script>
   <script src="/static/account-login.js?v=20261014-2" defer></script>
 </head>
@@ -52,7 +52,7 @@
         <button class="icon-button" id="accountsRefresh" type="button" title="刷新账号"><i data-lucide="refresh-cw"></i></button>
       </div>
       <div class="table-wrap">
-        <table><thead><tr><th>账号</th><th>状态</th><th>余额 / 套餐</th><th>优先级</th><th>并发</th><th>使用</th><th>代理</th><th>CDP</th><th>最近检测</th><th class="actions-col">操作</th></tr></thead><tbody id="accountsBody"></tbody></table>
+        <table><thead><tr><th>账号</th><th>状态</th><th>会员等级 / 有效期</th><th>余额 / 套餐</th><th>优先级</th><th>并发</th><th>使用</th><th>代理</th><th>CDP</th><th>最近检测</th><th class="actions-col">操作</th></tr></thead><tbody id="accountsBody"></tbody></table>
         <div class="empty" id="accountsEmpty"><i data-lucide="users"></i><span>暂无账号</span></div>
       </div>
     </section>
@@ -128,7 +128,7 @@
   <dialog id="settingsDialog" class="settings-dialog"><form class="dialog-form" id="settingsForm">
     <header class="settings-dialog-header"><div><p class="eyebrow">RUNTIME CONTROL PLANE</p><h2>运行设置</h2><p class="settings-subtitle">任务执行、会话恢复、代理分配与请求归一化实时配置</p></div><button class="icon-button close" type="button"><i data-lucide="x"></i></button></header>
     <div class="settings-sections">
-      <fieldset class="settings-card account-settings-card"><legend>任务与账号维护</legend><div class="form-grid settings-form-grid"><label>任务并发数<input name="task_workers" type="number" min="1" max="50" required></label><label>排队容量<input name="task_queue_capacity" type="number" min="0" max="10000" required></label><label>轮询间隔（秒）<input name="poll_interval_seconds" type="number" min="2" max="120" required></label><label>任务超时（秒）<input name="task_timeout_seconds" type="number" min="60" max="7200" required></label><label>低余额自动禁用<input name="low_balance_disable_threshold" type="number" min="0" step="0.01" required></label><label class="check"><input name="daily_checkin_enabled" type="checkbox">启用每日签到</label></div></fieldset>
+      <fieldset class="settings-card account-settings-card"><legend>任务与账号维护</legend><div class="form-grid settings-form-grid"><label>任务并发数<input name="task_workers" type="number" min="1" max="50" required></label><label>全局素材准备并发<input name="media_preparation_concurrency" type="number" min="1" max="50" required></label><label>排队容量<input name="task_queue_capacity" type="number" min="0" max="10000" required></label><label>轮询间隔（秒）<input name="poll_interval_seconds" type="number" min="2" max="120" required></label><label>任务超时（秒）<input name="task_timeout_seconds" type="number" min="60" max="7200" required></label><label>低余额自动禁用<input name="low_balance_disable_threshold" type="number" min="0" step="0.01" required></label><label class="check"><input name="daily_checkin_enabled" type="checkbox">启用每日签到</label></div></fieldset>
       <fieldset class="settings-card browser-settings-card"><legend>浏览器与 CDP</legend><div class="form-grid settings-form-grid"><label class="wide">Chrome 可执行文件<input name="chrome_executable" class="mono"></label><label class="wide">Chrome Profile 根目录<input name="chrome_user_data_root" class="mono"></label></div></fieldset>
       <fieldset class="settings-card normalization-settings-card"><legend>参考素材</legend><div class="form-grid settings-form-grid"><label class="check"><input name="allow_video_reference_inputs" type="checkbox">允许输入视频参考素材</label><label class="check"><input name="prompt_media_reference_cleanup_enabled" type="checkbox">转换提示词中的素材编号为 Pippit 引用</label></div></fieldset>
     </div>
