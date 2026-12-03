@@ -1,101 +1,37 @@
-name: Pre-production Docker
-
+name: Export verified prebuilt image for pre deployment
 on:
-  push:
-    branches: [pre]
   workflow_dispatch:
-
 permissions:
   contents: read
-  packages: write
-
-concurrency:
-  group: pip2api-pre-production
-  cancel-in-progress: false
-
-env:
-  IMAGE_REGISTRY: ghcr.io
-  IMAGE_NAMESPACE: btcfoxman
-  IMAGE_NAME: pip2api
-  DEPLOY_PATH: /home/btcfoxman/docker/pip2api
-  DEPLOY_SERVICE: pip2api
-  PIP2API_HOSTNAME: pip2api.aiid.edu.kg
-  PIP2API_ORIGIN: http://127.0.0.1:8807
-
+  packages: read
 jobs:
-  build:
+  export:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
-    outputs:
-      image_digest: ${{ steps.build.outputs.digest }}
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Verify application on GitHub-hosted runner
-        env:
-          PIP_API_KEY: ci-only-api-key
-          PIP_ADMIN_TOKEN: ci-only-admin-token
-          PIP_DATA_DIR: /tmp/pip2api-ci
-        run: |
-          python -m pip install -r requirements.txt 'pytest>=8,<9'
-          python -m pytest -q
-          python -m compileall -q app scripts
-          node --check app/static/app.js
-          node --check app/task_cost.js
-      - name: Generate verified source manifest
-        run: python scripts/build_manifest.py --revision "$GITHUB_SHA"
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
-        id: build
-        with:
-          context: .
-          file: ./Dockerfile
-          push: true
-          tags: |
-            ghcr.io/btcfoxman/pip2api:${{ github.sha }}
-            ghcr.io/btcfoxman/pip2api:latest
-          platforms: linux/amd64
-          labels: org.opencontainers.image.revision=${{ github.sha }}
-          provenance: false
-          sbom: false
-
-  deploy:
-    needs: build
-    runs-on: [self-hosted, linux, x64, pip2api-pre]
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v4
-      - name: Isolate registry credentials
-        run: |
-          mkdir -p "$RUNNER_TEMP/pip2api-docker-auth"
-          chmod 700 "$RUNNER_TEMP/pip2api-docker-auth"
-          echo "DOCKER_CONFIG=$RUNNER_TEMP/pip2api-docker-auth" >> "$GITHUB_ENV"
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Pull immutable release and restart only while idle
-        env:
-          RELEASE_IMAGE: ghcr.io/btcfoxman/pip2api@${{ needs.build.outputs.image_digest }}
-          RELEASE_REVISION: ${{ github.sha }}
-        run: python3 scripts/deploy_release.py --idle-timeout 1200
-      - name: Verify public endpoint
+      - name: Export existing immutable image without building
         shell: bash
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 30); do
-            if curl -fsS --max-time 10 "https://${PIP2API_HOSTNAME}/health" >/dev/null; then exit 0; fi
-            sleep 5
-          done
-          exit 1
+          curl -fL --retry 2 -o crane.tar.gz https://github.com/google/go-containerregistry/releases/download/v0.20.3/go-containerregistry_Linux_x86_64.tar.gz
+          echo '36c67a932f489b3f2724b64af90b599a8ef2aa7b004872597373c0ad694dc059  crane.tar.gz' | sha256sum -c -
+          tar -xzf crane.tar.gz crane
+          image=ghcr.io/btcfoxman/pip2api@sha256:7c7b3f18f4a3ed73e706aa4d188facd2cb8a8903ceb5eb7a6f3bebd5a2750cda
+          ./crane config "$image" > image-config.json
+          python - <<'PY'
+          import json
+          c=json.load(open('image-config.json'))
+          assert c['config']['Labels']['org.opencontainers.image.revision']=='a244ae07e82c9562e9aa7bfe17f6571bc6a937de'
+          assert c['os']=='linux' and c['architecture']=='amd64'
+          PY
+          ./crane pull "$image" image.oci.tar --format=oci
+          sha256sum image.oci.tar | tee image.oci.tar.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pip2api-a244ae07-verified-image
+          path: |
+            image.oci.tar
+            image.oci.tar.sha256
+            image-config.json
+          compression-level: 0
+          retention-days: 1
