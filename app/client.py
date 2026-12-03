@@ -23,6 +23,7 @@ from .catalog import bind_prompt
 from .media import MediaError, _download, upload_media, upload_media_bytes
 from .store import Store
 from .membership import subscription_observation
+from .preparation import bounded_lock, remaining, report
 
 
 _RESOURCE_LOCK_GUARD = threading.Lock()
@@ -41,27 +42,41 @@ def _resource_lock(*key):
 
 class MediaPreparationSlots:
     """Bound files resident in memory across tasks, including files awaiting upload."""
-    def __init__(self, limit: int):
+    def __init__(self, limit: int, per_account_limit: int | None = None):
         self._condition = threading.Condition()
         self._active = 0
         self._limit = limit
+        self._per_account_limit = per_account_limit
+        self._accounts: dict[int, int] = {}
 
-    def resize(self, limit: int) -> None:
+    def resize(self, limit: int, per_account_limit: int | None = None) -> None:
         with self._condition:
             self._limit = limit
+            if per_account_limit is not None:
+                self._per_account_limit = per_account_limit
             self._condition.notify_all()
 
     @contextmanager
-    def slot(self):
+    def slot(self, account_id=None):
+        report("media_slot")
         with self._condition:
-            self._condition.wait_for(lambda: self._active < self._limit)
+            # Waiting for one account never reserves a global memory slot.
+            while (self._active >= self._limit or
+                   (account_id is not None and self._per_account_limit is not None and
+                    self._accounts.get(account_id, 0) >= self._per_account_limit)):
+                self._condition.wait(timeout=remaining(.25))
+            remaining()
             self._active += 1
+            self._accounts[account_id] = self._accounts.get(account_id, 0) + 1
         try:
             yield
         finally:
             with self._condition:
                 self._active -= 1
-                self._condition.notify()
+                self._accounts[account_id] -= 1
+                if not self._accounts[account_id]:
+                    del self._accounts[account_id]
+                self._condition.notify_all()
 
 
 class PippitError(Exception):
@@ -317,7 +332,7 @@ class PippitClient:
 
     def _project(self) -> str:
         if not self._task_project:
-            with _resource_lock("project", self.account["cdp_port"]):
+            with bounded_lock(_resource_lock("project", self.account["cdp_port"]), "project"):
                 self._task_project = str(self.browser.ensure_project_id())
         return self._task_project
 
@@ -325,29 +340,36 @@ class PippitClient:
         proxy = str(self.account.get("proxy_url") or "")
         project_id = self._project()
         result: dict[str, list[dict[str, Any]]] = {}
+        total = sum(len(normalized[k]) for k in ("images", "videos", "audios"))
+        completed = 0
         for kind in ("images", "videos", "audios"):
             result[kind] = []
             for index, source in enumerate(normalized[kind], 1):
+                report("media", completed=completed, total=total, kind=kind, index=index)
                 if source.startswith("pippit:"):
                     uploaded = upload_media(source, kind, browser=self.browser, proxy_url=proxy)
                     reference = self._query_asset_ref(uploaded, kind, project_id)
                 else:
-                    with self.media_slots.slot() if self.media_slots is not None else nullcontext():
+                    with self.media_slots.slot(self.account.get("id")) if self.media_slots is not None else nullcontext():
                         try:
                             reference = self._prepare_reference(source, kind, proxy, project_id)
                         except MediaError as exc:
                             raise MediaError(f"{kind} {index}/{len(normalized[kind])}: {exc}") from exc
                 result[kind].append(reference)
+                completed += 1
+                report("media_ready", completed=completed, total=total)
         return result
 
     def _prepare_reference(self, source: str, kind: str, proxy: str, project_id: str) -> dict[str, Any]:
+        report("download")
         data, mime, filename = _download(source, kind, proxy)
+        remaining()
         if self.store is None:
             uploaded = upload_media_bytes(data, mime, filename, kind, browser=self.browser)
             return self._query_asset_ref(uploaded, kind, project_id)
         digest = hashlib.sha256(data).hexdigest()
         account_id = int(self.account["id"])
-        with _resource_lock("asset", account_id, kind, digest):
+        with bounded_lock(_resource_lock("asset", account_id, kind, digest), "asset_queue"):
             cached = self.store.media_cache_get(account_id, kind, digest)
             if cached:
                 try:
@@ -367,6 +389,7 @@ class PippitClient:
 
     def _query_asset_ref(self, uploaded: dict[str, Any], kind: str,
                          project_id: str) -> dict[str, Any]:
+        report("asset_verify")
         asset_id = str(uploaded["pippit_asset_id"])
         data = self.browser.post("/api/biz/v1/asset/query", {
             "Base": {"Client": "web"}, "project_id": int(project_id),

@@ -97,6 +97,8 @@ class Store:
                     db.execute(f"ALTER TABLE accounts ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
             if "attempted_account_ids_json" not in {row[1] for row in db.execute("PRAGMA table_info(tasks)")}:
                 db.execute("ALTER TABLE tasks ADD COLUMN attempted_account_ids_json TEXT NOT NULL DEFAULT '[]'")
+            if "preparation_json" not in {row[1] for row in db.execute("PRAGMA table_info(tasks)")}:
+                db.execute("ALTER TABLE tasks ADD COLUMN preparation_json TEXT NOT NULL DEFAULT '{}'")
         try:
             self.path.chmod(0o600)
         except OSError:
@@ -127,6 +129,7 @@ class Store:
     def _task(row: sqlite3.Row) -> dict[str, Any]:
         value = dict(row)
         value["attempted_account_ids"] = json.loads(value.pop("attempted_account_ids_json"))
+        value["preparation"] = json.loads(value.pop("preparation_json", "{}"))
         value["request"] = json.loads(value.pop("request_json"))
         value["normalized"] = json.loads(value.pop("normalized_json"))
         value["result_urls"] = json.loads(value.pop("result_json"))
@@ -332,6 +335,8 @@ class Store:
             data["result_json"] = _json(values["result_urls"])
         if "attempted_account_ids" in values:
             data["attempted_account_ids_json"] = _json(values["attempted_account_ids"])
+        if "preparation" in values:
+            data["preparation_json"] = _json(values["preparation"])
         if "cost_evidence" in values:
             current = self.task(task_id) or {}
             normalized = dict(current.get("normalized") or {})

@@ -17,6 +17,8 @@ from typing import Any
 
 import websocket
 
+from .preparation import bounded_lock, remaining, report, preparation_budget, upload_seconds
+
 
 BASE = "https://www.pippit.ai"
 _PROCESS_LOCK = threading.RLock()
@@ -48,7 +50,7 @@ def account_proxy_url(account: dict[str, Any]) -> str:
 def _targets(port: int) -> list[dict[str, Any]]:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(f"http://127.0.0.1:{port}/json", timeout=4) as response:
+        with opener.open(f"http://127.0.0.1:{port}/json", timeout=remaining(4)) as response:
             return json.load(response)
     except Exception as exc:
         raise BrowserError(f"Pippit CDP port {port} is unavailable: {type(exc).__name__}") from exc
@@ -74,12 +76,17 @@ def _upload_page(port: int) -> dict[str, Any]:
     # Target.createTarget is issued through the existing page so its cookies and
     # account proxy remain the same. A separate tab preserves an open project.
     source = _page(port)
-    ws = websocket.create_connection(source["webSocketDebuggerUrl"], timeout=10,
+    ws = websocket.create_connection(source["webSocketDebuggerUrl"], timeout=remaining(10),
                                      suppress_origin=True)
     try:
         ws.send(json.dumps({"id": 1, "method": "Target.createTarget",
                             "params": {"url": _UPLOAD_TAB_URL, "background": True}}))
+        deadline = time.monotonic() + remaining(10)
         while True:
+            left = min(remaining(10), deadline - time.monotonic())
+            if left <= 0:
+                raise BrowserError("Pippit upload tab command timed out")
+            ws.settimeout(left)
             reply = json.loads(ws.recv())
             if reply.get("id") == 1:
                 if reply.get("error") or not (reply.get("result") or {}).get("targetId"):
@@ -266,11 +273,16 @@ class CDPBrowser:
 
     def command(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         target = _page(self.port)
-        ws = websocket.create_connection(target["webSocketDebuggerUrl"], timeout=self.timeout,
+        ws = websocket.create_connection(target["webSocketDebuggerUrl"], timeout=remaining(self.timeout),
                                          suppress_origin=True)
         try:
+            deadline = time.monotonic() + remaining(self.timeout)
             ws.send(json.dumps({"id": 1, "method": method, "params": params or {}}))
             while True:
+                left = min(remaining(self.timeout), deadline - time.monotonic())
+                if left <= 0:
+                    raise BrowserError(f"CDP {method} command deadline exceeded")
+                ws.settimeout(left)
                 result = json.loads(ws.recv())
                 if result.get("id") != 1:
                     continue
@@ -382,23 +394,30 @@ class CDPBrowser:
             raise BrowserError("local upload file is missing")
         with _PROCESS_LOCK:
             lock = _UPLOAD_LOCKS.setdefault(self.port, threading.RLock())
-        with lock:
-            return self._upload_file_locked(path)
+        with bounded_lock(lock, "upload_queue"):
+            with preparation_budget(upload_seconds()):
+                report("upload")
+                return self._upload_file_locked(path)
 
     def _upload_file_locked(self, path: Path) -> dict[str, Any]:
         target = _upload_page(self.port)
-        ws = websocket.create_connection(target["webSocketDebuggerUrl"], timeout=90,
+        ws = websocket.create_connection(target["webSocketDebuggerUrl"], timeout=remaining(90),
                                          suppress_origin=True)
         sequence = 0
         pending: deque[dict[str, Any]] = deque()
 
         def command(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
             nonlocal sequence
-            ws.settimeout(90)
+            deadline = time.monotonic() + remaining(90)
+            ws.settimeout(remaining(90))
             sequence += 1
             current = sequence
             ws.send(json.dumps({"id": current, "method": method, "params": params or {}}))
             while True:
+                left = min(remaining(90), deadline - time.monotonic())
+                if left <= 0:
+                    raise BrowserError(f"CDP {method} command deadline exceeded")
+                ws.settimeout(left)
                 event = json.loads(ws.recv())
                 if event.get("id") == current:
                     if event.get("error"):
@@ -509,6 +528,7 @@ class CDPBrowser:
                     raise BrowserError("Pippit upload input and menu are unavailable")
                 until = time.monotonic() + 8
                 while chooser is None and time.monotonic() < until:
+                    ws.settimeout(min(remaining(5), max(.01, until - time.monotonic())))
                     item = json.loads(ws.recv())
                     pending.append(item)
                     if item.get("method") == "Page.fileChooserOpened":
@@ -526,10 +546,11 @@ class CDPBrowser:
             idle_until = time.monotonic() + max(45, min(75, 30 + megabytes * 2))
             upload_started = False
             while time.monotonic() < until and (upload_started or time.monotonic() < idle_until) and create_result is None:
+                remaining()
                 if pending:
                     item = pending.popleft()
                 else:
-                    ws.settimeout(min(5, max(0.1, until - time.monotonic())))
+                    ws.settimeout(min(remaining(5), max(0.01, until - time.monotonic())))
                     try:
                         item = json.loads(ws.recv())
                     except websocket.WebSocketTimeoutException:
@@ -613,11 +634,15 @@ class CDPBrowser:
                     if not isinstance(create_result, dict) or "ret" not in create_result:
                         raise BrowserError("Pippit asset registration returned an invalid receipt")
                     create_body = registration_requests[request_id]
+            if create_result is None and not upload_started and urllib.parse.urlsplit(target.get("url") or "").fragment == "pip2api-upload":
+                with preparation_budget(5):
+                    command("Page.reload", {"ignoreCache": True})
         except (OSError, websocket.WebSocketException) as exc:
             raise BrowserError(f"Pippit browser upload failed: {type(exc).__name__}") from exc
         finally:
             try:
-                clear_composer_attachments()
+                with preparation_budget(5):
+                    clear_composer_attachments()
             except Exception:
                 # A failed upload must retain its original error. The next upload
                 # will try to clear any remaining composer attachments first.

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 
 def public_error(code: str, message: str) -> dict[str, str]:
+    if code == "PREPARATION_TIMEOUT":
+        return {"code": code, "message": "视频生成提交失败，请稍后重试~"}
     raw = (message or "").lower()
     kind = (code or "").upper()
     if (kind == "UPSTREAM_TEMPORARY" or

@@ -21,6 +21,7 @@ import requests
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .browser import BrowserError, BrowserRejected, CDPBrowser
+from .preparation import remaining, report
 
 
 MAX_MEDIA_BYTES = 200 * 1024 * 1024
@@ -168,10 +169,11 @@ def _download(source: str, kind: str, proxy_url: str = "") -> tuple[bytes, str, 
             # media host at the mercy of a consistently timing-out proxy.
             routes = ([direct_route] + routes + [direct_route]) if direct_first else (routes + [direct_route])
         for index, (route_name, route_proxy) in enumerate(routes):
+            report("download_proxy" if route_proxy else "download_direct")
             session = requests.Session()
             session.trust_env = False
             try:
-                with session.get(source, timeout=(10, 45) if route_proxy else (10, 60), stream=True,
+                with session.get(source, timeout=(remaining(10), remaining(45 if route_proxy else 60)), stream=True,
                                  proxies=route_proxy,
                                  allow_redirects=bool(route_proxy),
                                  headers={"User-Agent": "Mozilla/5.0"}) as response:
@@ -180,7 +182,8 @@ def _download(source: str, kind: str, proxy_url: str = "") -> tuple[bytes, str, 
                     response.raise_for_status()
                     chunks = []
                     total = 0
-                    for chunk in response.iter_content(1024 * 1024):
+                    for chunk in response.iter_content(64 * 1024):
+                        remaining()
                         total += len(chunk)
                         if total > MAX_MEDIA_BYTES:
                             raise MediaError("reference media exceeds 200 MB")
@@ -263,6 +266,7 @@ def upload_media_bytes(data: bytes, mime: str, filename: str, kind: str, *,
             incomplete_retries = 0
             unique_retry = False
             while True:
+                remaining()
                 try:
                     result = browser.upload_file(path)
                     break

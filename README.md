@@ -51,3 +51,9 @@ Prompt references such as `视频1`, `video2`, `v3`, `视4`, `图片1`, `图1`, 
 - The online login window is available only to an authenticated console session. Its noVNC stream stays on the same origin and supports clipboard paste. Passwords typed there are not stored by PIP2API. Chrome profile data remain under `PIP_CHROME_USER_DATA_ROOT` and are removed when a service-managed account profile is reset or deleted.
 
 The upstream web protocol can change. If Pippit changes its direct tool or browser upload flow, an upstream rejection is surfaced in the task record rather than silently changing the requested generation parameters.
+
+## 素材准备保护
+
+设置中可配置全局素材准备并发、每账号素材准备并发（默认 2，范围 1–8）、准备阶段超时（默认 600 秒，范围 60–1800）和单次网页上传上限（默认 180 秒，范围 30–300）。准备预算覆盖等待素材名额、素材去重锁、网页上传锁以及素材读写。等待同账号名额不会占用全局名额；生成提交和已受理任务的查询仍保持账号原有并发。
+
+任务列表和详情显示具体准备阶段及已完成素材数。准备预算耗尽后不会发起生成请求，返回既有归一化消息。网页上传页无请求进展时会在原有有限重试前刷新专用上传页；已受理的生成任务不重发。

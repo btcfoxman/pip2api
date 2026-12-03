@@ -22,6 +22,7 @@ from .catalog import normalize_request
 from .client import PippitClient, PippitError, MediaPreparationSlots
 from .errors import public_error
 from .media import MediaError
+from .preparation import PreparationTimeout, preparation_budget, report, remaining
 from .store import Store
 from .daily_checkin import AccountCheckinBusy, DailyCheckinMixin, identity_snapshot, validated_credit_state
 
@@ -77,6 +78,9 @@ def _estimate_cost(normalized: dict[str, Any], costs: list[dict[str, Any]]) -> f
 DEFAULT_SETTINGS: dict[str, Any] = {
     "task_workers": 10,
     "media_preparation_concurrency": 4,
+    "media_preparation_per_account": 2,
+    "preparation_timeout_seconds": 600,
+    "media_upload_timeout_seconds": 180,
     "task_queue_capacity": 100,
     "poll_interval_seconds": 8,
     "task_timeout_seconds": 1800,
@@ -97,7 +101,8 @@ class Service(DailyCheckinMixin):
         self._pool = ThreadPoolExecutor(max_workers=50, thread_name_prefix="pip-task")
         self._lock = threading.RLock()
         self._active: dict[int, int] = {}
-        self._media_slots = MediaPreparationSlots(int(self.settings()["media_preparation_concurrency"]))
+        self._media_slots = MediaPreparationSlots(int(self.settings()["media_preparation_concurrency"]),
+            int(self.settings()["media_preparation_per_account"]))
         self._worker_slots = threading.BoundedSemaphore(50)
         self._started = False
         self._stop = threading.Event()
@@ -121,10 +126,16 @@ class Service(DailyCheckinMixin):
             limit = filtered["media_preparation_concurrency"]
             if type(limit) is not int or not 1 <= limit <= 50:
                 raise ValueError("media_preparation_concurrency must be an integer from 1 to 50")
+        for key, lower, upper in (("media_preparation_per_account", 1, 8),
+                                  ("preparation_timeout_seconds", 60, 1800),
+                                  ("media_upload_timeout_seconds", 30, 300)):
+            if key in filtered and (type(filtered[key]) is not int or not lower <= filtered[key] <= upper):
+                raise ValueError(f"invalid {key}")
         with self._lock:
             self.store.update_settings(filtered)
-            if "media_preparation_concurrency" in filtered:
-                self._media_slots.resize(filtered["media_preparation_concurrency"])
+            if {"media_preparation_concurrency", "media_preparation_per_account"} & filtered.keys():
+                current = self.settings()
+                self._media_slots.resize(current["media_preparation_concurrency"], current["media_preparation_per_account"])
         self._checkin_wakeup.set()
         return self.settings()
 
@@ -399,21 +410,33 @@ class Service(DailyCheckinMixin):
                     self.store.update_task(task_id, {"account_id": account_id,
                         "status": "preparing", "progress": 5, "balance_before": None,
                         "run_id": "", "thread_id": "", "error_code": "", "error_message": ""})
-                    account, owned = self.browser_runtime.acquire(account)
-                    client = PippitClient(account, store=self.store, media_slots=self._media_slots)
-                    # A just-started Chrome can expose CDP before the app is ready.
-                    for attempt in range(12):
-                        try:
-                            before = client.account_state()["available_balance"]
-                            break
-                        except BrowserError as exc:
-                            if "JavaScript request failed" not in str(exc) or attempt == 11:
-                                raise
-                            if self._stop.wait(2):
-                                return
-                    self.store.update_account(account_id, {"balance": before, "status": "active"})
-                    self.store.update_task(task_id, {"balance_before": before, "progress": 12})
-                    assets = client.upload_inputs(task["normalized"])
+                    settings = self.settings()
+                    detail = {"stage": "browser", "completed": 0,
+                              "total": sum(len(task["normalized"][k]) for k in ("images", "videos", "audios")),
+                              "deadline_at": time.time() + int(settings["preparation_timeout_seconds"])}
+                    def progress(stage, changes):
+                        detail.update(changes, stage=stage, updated_at=time.time())
+                        value = 12 + int(16 * detail["completed"] / max(1, detail["total"]))
+                        self.store.update_task(task_id, {"preparation": detail, "progress": value})
+                    with preparation_budget(int(settings["preparation_timeout_seconds"]), progress,
+                            upload_seconds=int(settings["media_upload_timeout_seconds"]),
+                            cancelled=self._stop.is_set):
+                        report("browser")
+                        account, owned = self.browser_runtime.acquire(account)
+                        client = PippitClient(account, store=self.store, media_slots=self._media_slots)
+                        # A just-started Chrome can expose CDP before the app is ready.
+                        for attempt in range(12):
+                            try:
+                                before = client.account_state()["available_balance"]
+                                break
+                            except BrowserError as exc:
+                                if "JavaScript request failed" not in str(exc) or attempt == 11:
+                                    raise
+                                if self._stop.wait(2):
+                                    return
+                        self.store.update_account(account_id, {"balance": before, "status": "active"})
+                        self.store.update_task(task_id, {"balance_before": before, "progress": 12})
+                        assets = client.upload_inputs(task["normalized"])
                     self.store.update_task(task_id, {"cost_evidence": input_evidence(assets)})
                     if self._stop.is_set():
                         return
@@ -450,6 +473,9 @@ class Service(DailyCheckinMixin):
                         "balance_before": None, "error_code": "INSUFFICIENT_CREDITS",
                         "error_message": credit_reason})
                     continue
+                except PreparationTimeout as exc:
+                    self._fail(task_id, "PREPARATION_TIMEOUT", str(exc))
+                    return
                 except (BrowserError, PippitError, MediaError, ValueError) as exc:
                     self._fail(task_id, type(exc).__name__.upper(), str(exc))
                     return
