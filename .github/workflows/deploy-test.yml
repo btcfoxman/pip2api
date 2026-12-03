@@ -24,7 +24,8 @@ jobs:
           assert c['config']['Labels']['org.opencontainers.image.revision']=='a244ae07e82c9562e9aa7bfe17f6571bc6a937de'
           assert c['os']=='linux' and c['architecture']=='amd64'
           PY
-          ./crane pull "$image" image.oci.tar --format=oci
+          ./crane pull "$image" image.oci --format=oci
+          tar -C image.oci -cf image.oci.tar oci-layout index.json blobs
           sha256sum image.oci.tar | tee image.oci.tar.sha256
       - uses: actions/upload-artifact@v4
         with:
