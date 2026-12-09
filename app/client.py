@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .reference_usage import probe_bytes, positive_seconds, usage_record, cached_bytes_duration
+
 import json
 import ast
 import hashlib
@@ -342,6 +344,8 @@ class PippitClient:
         result: dict[str, list[dict[str, Any]]] = {}
         total = sum(len(normalized[k]) for k in ("images", "videos", "audios"))
         completed = 0
+        self._reference_durations, self._reference_hashes = [], []
+        self.reference_usage = None
         for kind in ("images", "videos", "audios"):
             result[kind] = []
             for index, source in enumerate(normalized[kind], 1):
@@ -349,6 +353,10 @@ class PippitClient:
                 if source.startswith("pippit:"):
                     uploaded = upload_media(source, kind, browser=self.browser, proxy_url=proxy)
                     reference = self._query_asset_ref(uploaded, kind, project_id)
+                    if kind == "videos":
+                        # Asset-only references have no staged bytes; omit uncertain units.
+                        self._reference_durations.append(None)
+                        self._reference_hashes.append(None)
                 else:
                     with self.media_slots.slot(self.account.get("id")) if self.media_slots is not None else nullcontext():
                         try:
@@ -358,22 +366,42 @@ class PippitClient:
                 result[kind].append(reference)
                 completed += 1
                 report("media_ready", completed=completed, total=total)
+        self.reference_usage = usage_record(self._reference_durations,
+            expected_count=len(normalized.get("videos") or []), hashes=self._reference_hashes)
         return result
 
     def _prepare_reference(self, source: str, kind: str, proxy: str, project_id: str) -> dict[str, Any]:
         report("download")
         data, mime, filename = _download(source, kind, proxy)
         remaining()
+        def measure(uploaded):
+            if kind != "videos":
+                return
+            seconds = positive_seconds(uploaded.get("_verified_video_seconds"))
+            if seconds is None:
+                directory = self.store.path.parent / "reference-durations" if self.store is not None and hasattr(self.store, "path") else None
+                seconds = cached_bytes_duration(data, filename, directory, measure=probe_bytes)
+            uploaded["_verified_video_seconds"] = seconds
+            # Also supports direct calls from maintenance/upload tests.
+            if not hasattr(self, "_reference_durations"):
+                self._reference_durations, self._reference_hashes = [], []
+            self._reference_durations.append(seconds)
+            self._reference_hashes.append(hashlib.sha256(data).hexdigest())
         if self.store is None:
             uploaded = upload_media_bytes(data, mime, filename, kind, browser=self.browser)
-            return self._query_asset_ref(uploaded, kind, project_id)
+            reference = self._query_asset_ref(uploaded, kind, project_id)
+            measure(uploaded)
+            return reference
         digest = hashlib.sha256(data).hexdigest()
         account_id = int(self.account["id"])
         with bounded_lock(_resource_lock("asset", account_id, kind, digest), "asset_queue"):
             cached = self.store.media_cache_get(account_id, kind, digest)
             if cached:
                 try:
-                    return self._query_asset_ref(cached, kind, project_id)
+                    reference = self._query_asset_ref(cached, kind, project_id)
+                    measure(cached)
+                    self.store.media_cache_put(account_id, kind, digest, cached)
+                    return reference
                 except PippitError:
                     self.store.media_cache_delete(account_id, kind, digest)
             for attempt in range(2):
@@ -384,6 +412,7 @@ class PippitClient:
                 except PippitAssetMismatch:
                     if attempt:
                         raise
+            measure(uploaded)
             self.store.media_cache_put(account_id, kind, digest, uploaded)
             return reference
 

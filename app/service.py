@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .reference_usage import public_usage
+
 from .cost_adapter import input_evidence, settle_failed_balance
 
 import os
@@ -437,7 +439,8 @@ class Service(DailyCheckinMixin):
                         self.store.update_account(account_id, {"balance": before, "status": "active"})
                         self.store.update_task(task_id, {"balance_before": before, "progress": 12})
                         assets = client.upload_inputs(task["normalized"])
-                    self.store.update_task(task_id, {"cost_evidence": input_evidence(assets)})
+                    self.store.update_task(task_id, {"cost_evidence": {**input_evidence(assets),
+                        "reference_usage": getattr(client, "reference_usage", None)}})
                     if self._stop.is_set():
                         return
                     self.store.update_task(task_id, {"progress": 30})
@@ -609,4 +612,8 @@ class Service(DailyCheckinMixin):
                   "account_id": task.get("account_id")}
         if task["status"] in {"failed", "expired"}:
             result["error"] = public_error(task["error_code"], task["error_message"])
+        evidence = (task.get("normalized") or {}).get("_cost_evidence") or {}
+        usage = public_usage(evidence.get("reference_usage"), task["status"])
+        if usage is not None:
+            result["billing_usage"] = usage
         return result
