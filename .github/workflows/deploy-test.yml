@@ -28,6 +28,7 @@ jobs:
     timeout-minutes: 35
     outputs:
       image_digest: ${{ steps.build.outputs.digest }}
+      image_size: ${{ steps.image-metadata.outputs.image_size }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -73,6 +74,15 @@ jobs:
           provenance: false
           sbom: false
 
+      - name: Measure published image on hosted runner
+        id: image-metadata
+        env:
+          PUBLISHED_IMAGE: ghcr.io/btcfoxman/pip2api@${{ steps.build.outputs.digest }}
+        run: |
+          docker pull --platform linux/amd64 "$PUBLISHED_IMAGE"
+          image_size=$(docker image inspect "$PUBLISHED_IMAGE" --format '{{.Size}}')
+          echo "image_size=$image_size" >> "$GITHUB_OUTPUT"
+
   deploy:
     needs: build
     runs-on: [self-hosted, linux, x64, pip2api-pre]
@@ -89,11 +99,18 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compare direct/proxy and receive verified immutable image
+        env:
+          VERIFIED_IMAGE: ghcr.io/btcfoxman/pip2api:${{ github.sha }}
+          VERIFIED_DIGEST: ${{ needs.build.outputs.image_digest }}
+          VERIFIED_SIZE: ${{ needs.build.outputs.image_size }}
+        run: |
+          python3 scripts/pull_verified_image.py --image "$VERIFIED_IMAGE" --digest "$VERIFIED_DIGEST" --image-size "$VERIFIED_SIZE" --deploy-path "$DEPLOY_PATH"
       - name: Pull immutable release and restart only while idle
         env:
           RELEASE_IMAGE: ghcr.io/btcfoxman/pip2api@${{ needs.build.outputs.image_digest }}
           RELEASE_REVISION: ${{ github.sha }}
-        run: python3 scripts/deploy_release.py --idle-timeout 1200
+        run: python3 scripts/deploy_release.py --idle-timeout 1200 --preloaded
       - name: Verify public endpoint
         shell: bash
         run: |

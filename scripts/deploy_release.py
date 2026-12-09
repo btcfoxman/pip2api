@@ -244,7 +244,8 @@ def wait_for_health(container: str, runner=run, *, attempts=20, sleep=time.sleep
 
 
 def deploy(*, deploy_path: Path, service: str, container: str, image: str, revision: str,
-           idle_timeout: int = 600, runner=run, idle_wait=wait_for_idle, health_wait=wait_for_health) -> dict:
+           idle_timeout: int = 600, preloaded: bool = False, runner=run,
+           idle_wait=wait_for_idle, health_wait=wait_for_health) -> dict:
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise DeployError("release revision must be a full Git SHA")
     if not re.fullmatch(r"ghcr\.io/[a-z0-9_./-]+@sha256:[0-9a-f]{64}", image):
@@ -280,8 +281,11 @@ def deploy(*, deploy_path: Path, service: str, container: str, image: str, revis
         if not username:
             raise DeployError("GHCR_USERNAME is required when a registry token is set")
         runner(["docker", "login", "ghcr.io", "-u", username, "--password-stdin"], input_text=token, timeout=60)
-    runner(["docker", "pull", image], timeout=600)
+    if not preloaded:
+        runner(["docker", "pull", image], timeout=600)
     published = json.loads(runner(["docker", "image", "inspect", image]))[0]
+    if preloaded and image not in (published.get("RepoDigests") or []) and published.get("Id") != image.split("@", 1)[1]:
+        raise DeployError("preloaded image does not match the published immutable digest")
     if (published["Config"].get("Labels") or {}).get("org.opencontainers.image.revision") != revision:
         raise DeployError("published image OCI revision mismatch")
     read_counts = lambda: container_active_counts(container, runner)
@@ -330,9 +334,11 @@ if __name__ == "__main__":
     parser.add_argument("--image", default=os.environ.get("RELEASE_IMAGE"), required=not bool(os.environ.get("RELEASE_IMAGE")))
     parser.add_argument("--revision", default=os.environ.get("RELEASE_REVISION"), required=not bool(os.environ.get("RELEASE_REVISION")))
     parser.add_argument("--idle-timeout", type=int, default=600)
+    parser.add_argument("--preloaded", action="store_true")
     args = parser.parse_args()
     try:
         print(json.dumps(deploy(deploy_path=args.deploy_path, service=args.service, container=args.container,
-                                image=args.image, revision=args.revision, idle_timeout=args.idle_timeout)))
+                                image=args.image, revision=args.revision, idle_timeout=args.idle_timeout,
+                                preloaded=args.preloaded)))
     except (DeployError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         raise SystemExit("deployment stopped: " + str(exc)) from None

@@ -56,6 +56,7 @@ class DeploymentFixture:
         self.current = copy.deepcopy(self.original)
         self.config_mutation = False
         self.bad_revision = False
+        self.bad_digest = False
         self.change_env_file_after_pull = False
         self.accept_on_restart = False
         self.fail_new_health = False
@@ -71,7 +72,8 @@ class DeploymentFixture:
             return json.dumps([self.current])
         if args[:3] == ["docker", "image", "inspect"]:
             revision = "f" * 40 if self.bad_revision else REVISION
-            return json.dumps([{"Config": {"Labels": {"org.opencontainers.image.revision": revision}}}])
+            return json.dumps([{"RepoDigests": [] if self.bad_digest else [IMAGE],
+                                "Config": {"Labels": {"org.opencontainers.image.revision": revision}}}])
         if args[:2] == ["docker", "pull"]:
             if self.change_env_file_after_pull:
                 (self.root / ".env").write_text("PIP_API_KEY=CHANGED_PRIVATELY\n")
@@ -137,6 +139,23 @@ class GuardedDeploymentTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.fixture = DeploymentFixture(Path(self.directory.name).resolve())
+
+    def test_preloaded_immutable_image_does_not_repeat_the_download(self):
+        self.fixture.perform(preloaded=True)
+        self.assertEqual(len(self.fixture.restarts()), 1)
+        self.assertFalse(any(command[:2] == ["docker", "pull"] for command in self.fixture.commands))
+
+    def test_preloaded_image_with_missing_digest_is_rejected_before_restart(self):
+        self.fixture.bad_digest = True
+        with self.assertRaisesRegex(DeployError, "published immutable digest"):
+            self.fixture.perform(preloaded=True)
+        self.assertEqual(self.fixture.restarts(), [])
+
+    def test_preloaded_image_still_requires_expected_revision(self):
+        self.fixture.bad_revision = True
+        with self.assertRaisesRegex(DeployError, "OCI revision mismatch"):
+            self.fixture.perform(preloaded=True)
+        self.assertEqual(self.fixture.restarts(), [])
 
     def test_full_release_retains_all_five_layers_environment_mounts_and_backup(self):
         fixture = self.fixture
