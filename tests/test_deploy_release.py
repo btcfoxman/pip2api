@@ -13,6 +13,7 @@ from scripts.build_manifest import build_manifest
 from scripts.deploy_release import (
     DeployError, active_counts, database_host_path, deploy, forbid_code_mounts,
     wait_for_idle, COUNT_SOURCE, BACKUP_SOURCE, backup_database, container_active_counts,
+    inspect_preloaded_image,
 )
 
 
@@ -278,6 +279,30 @@ class GuardedDeploymentTests(unittest.TestCase):
 
 
 class DeploymentHelpersTests(unittest.TestCase):
+    def test_verified_archive_receipt_resolves_without_a_second_registry_pull(self):
+        local_id = "sha256:" + "d" * 64
+        expected = {"Id": local_id, "Config": {"Labels": {"org.opencontainers.image.revision": REVISION}}}
+        calls = []
+        def runner(args):
+            calls.append(args)
+            if args == ["docker", "image", "inspect", IMAGE]:
+                raise DeployError("no local RepoDigest")
+            self.assertEqual(args, ["docker", "image", "inspect", local_id])
+            return json.dumps([expected])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt = {"image": IMAGE.split("@")[0] + ":" + REVISION,
+                       "manifest_digest": IMAGE.split("@")[1], "loaded_image_id": local_id,
+                       "archive_proof": {"verified_layer_count": 12}}
+            path = root / "last-image-pull.safe.json"
+            path.write_text(json.dumps(receipt))
+            self.assertEqual(inspect_preloaded_image(root, IMAGE, REVISION, runner), (local_id, expected))
+            receipt["manifest_digest"] = "sha256:" + "f" * 64
+            path.write_text(json.dumps(receipt))
+            with self.assertRaisesRegex(DeployError, "requested artifact"):
+                inspect_preloaded_image(root, IMAGE, REVISION, runner)
+        self.assertFalse(any(args[:2] == ["docker", "pull"] for args in calls))
+
     def test_container_counts_are_readonly_and_invalid_counts_fail_closed(self):
         commands = []
         def response(args):

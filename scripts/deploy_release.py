@@ -243,6 +243,34 @@ def wait_for_health(container: str, runner=run, *, attempts=20, sleep=time.sleep
     raise DeployError("release failed the lightweight health check")
 
 
+def inspect_preloaded_image(deploy_path: Path, image: str, revision: str, runner=run) -> tuple[str, dict]:
+    """Resolve the exact verified artifact, including Docker archive imports.
+
+    Docker load need not register a RepoDigest. The pull controller's receipt
+    binds its checked manifest/config/rootfs to the immutable local image ID.
+    """
+    try:
+        published = json.loads(runner(["docker", "image", "inspect", image]))[0]
+    except DeployError:
+        try:
+            receipt = json.loads((deploy_path / "last-image-pull.safe.json").read_text())
+        except (OSError, ValueError):
+            raise DeployError("verified preload receipt is unavailable") from None
+        expected_tag = image.split("@", 1)[0] + ":" + revision
+        local_id = receipt.get("loaded_image_id", "")
+        if (receipt.get("image") != expected_tag or receipt.get("manifest_digest") != image.split("@", 1)[1]
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", local_id)
+                or not receipt.get("archive_proof", {}).get("verified_layer_count")):
+            raise DeployError("verified preload receipt does not match the requested artifact")
+        published = json.loads(runner(["docker", "image", "inspect", local_id]))[0]
+        if published.get("Id") != local_id:
+            raise DeployError("verified preload local image identity changed")
+        return local_id, published
+    if image not in (published.get("RepoDigests") or []) and published.get("Id") != image.split("@", 1)[1]:
+        raise DeployError("preloaded image does not match the published immutable digest")
+    return image, published
+
+
 def deploy(*, deploy_path: Path, service: str, container: str, image: str, revision: str,
            idle_timeout: int = 600, preloaded: bool = False, runner=run,
            idle_wait=wait_for_idle, health_wait=wait_for_health) -> dict:
@@ -250,6 +278,9 @@ def deploy(*, deploy_path: Path, service: str, container: str, image: str, revis
         raise DeployError("release revision must be a full Git SHA")
     if not re.fullmatch(r"ghcr\.io/[a-z0-9_./-]+@sha256:[0-9a-f]{64}", image):
         raise DeployError("release image must be an immutable GHCR digest")
+    published_image = image
+    if preloaded:
+        image, published = inspect_preloaded_image(deploy_path, image, revision, runner)
     before = inspect_container(container, runner)
     if not before.get("State", {}).get("Running"):
         raise DeployError("existing service must be running before a guarded rollout")
@@ -283,9 +314,7 @@ def deploy(*, deploy_path: Path, service: str, container: str, image: str, revis
         runner(["docker", "login", "ghcr.io", "-u", username, "--password-stdin"], input_text=token, timeout=60)
     if not preloaded:
         runner(["docker", "pull", image], timeout=600)
-    published = json.loads(runner(["docker", "image", "inspect", image]))[0]
-    if preloaded and image not in (published.get("RepoDigests") or []) and published.get("Id") != image.split("@", 1)[1]:
-        raise DeployError("preloaded image does not match the published immutable digest")
+        published = json.loads(runner(["docker", "image", "inspect", image]))[0]
     if (published["Config"].get("Labels") or {}).get("org.opencontainers.image.revision") != revision:
         raise DeployError("published image OCI revision mismatch")
     read_counts = lambda: container_active_counts(container, runner)
@@ -318,7 +347,7 @@ def deploy(*, deploy_path: Path, service: str, container: str, image: str, revis
         raise DeployError("release verification failed; previous immutable image restored") from None
     if _file_hashes(preserved_files) != hashes:
         raise DeployError("original Compose/environment files changed unexpectedly")
-    proof = {"revision": revision, "image": image, "previous_image_id": before["Image"],
+    proof = {"revision": revision, "image": image, "published_image": published_image, "previous_image_id": before["Image"],
              "compose_layers": [str(path) for path in layers], "configuration_sha256": hashes,
              "mounts_preserved": True, "application_environment_preserved": True,
              "source_manifest_verified": True, "rollback_override": str(rollback_override)}
