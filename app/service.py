@@ -440,7 +440,8 @@ class Service(DailyCheckinMixin):
                         self.store.update_task(task_id, {"balance_before": before, "progress": 12})
                         assets = client.upload_inputs(task["normalized"])
                     self.store.update_task(task_id, {"cost_evidence": {**input_evidence(assets),
-                        "reference_usage": getattr(client, "reference_usage", None)}})
+                        "reference_usage": (getattr(client, "reference_usage", None)
+                            if isinstance(getattr(client, "reference_usage", None), dict) else None)}})
                     if self._stop.is_set():
                         return
                     self.store.update_task(task_id, {"progress": 30})

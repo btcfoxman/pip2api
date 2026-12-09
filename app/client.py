@@ -400,7 +400,6 @@ class PippitClient:
                 try:
                     reference = self._query_asset_ref(cached, kind, project_id)
                     measure(cached)
-                    self.store.media_cache_put(account_id, kind, digest, cached)
                     return reference
                 except PippitError:
                     self.store.media_cache_delete(account_id, kind, digest)

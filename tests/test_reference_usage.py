@@ -55,6 +55,7 @@ def test_pippit_probes_downloaded_bytes_once_and_reuses_verified_content_cache(t
     for _ in range(2):
         assert client.upload_inputs(normalized)["videos"] == [{"pippit_asset_id": "v1", "metadata": {}}]
     assert calls == [b"existing-video"]
+    normalized.update(upstream_model="fixture", duration=4, resolution="480p", aspect_ratio="16:9")
     task = store.create_task("reference-facts", {}, normalized)
     store.update_task(task["id"], {"status": "succeeded", "cost_evidence": {"reference_usage": client.reference_usage}})
     restarted = Store(str(tmp_path / "pip.db")).task(task["id"])
